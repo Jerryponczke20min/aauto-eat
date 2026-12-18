@@ -1,4 +1,4 @@
-name: Build Mod
+name: Build Fabric Mod
 
 on:
   push:
@@ -21,19 +21,18 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Nadaj uprawnienia dla Gradle Wrapper
-        run: chmod +x ./gradlew
-
       - name: Skonfiguruj Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
 
       - name: Zbuduj moda
-        run: ./gradlew build
+        run: gradle build
 
       - name: Zapisz zbudowany plik .jar jako artefakt
         uses: actions/upload-artifact@v4
         with:
-          name: mod-build-1.21.4
+          name: fabric-mod-1.21.4
           path: |
             build/libs/*.jar
             !build/libs/*-sources.jar
