@@ -1,0 +1,199 @@
+package pl.anarchyauto;
+
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.world.ClientWorld;
+import net.minecraft.item.ItemStack;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+/**
+ * Niskie HP -> kop 3 bloki w dół -> zakryj się blokiem nad głową -> czekaj na regenerację
+ * -> odkop się -> wyjdź pillarem -> spójrz w ustawiony kierunek.
+ */
+final class PanicEscape {
+    enum S { IDLE, DIG, SEAL, HIDE, OPEN, PILLAR }
+
+    S s = S.IDLE;
+    private int startY, ticks, cooldown, prevSlot = -1;
+
+    boolean busy() {
+        return s == S.DIG || s == S.SEAL || s == S.OPEN || s == S.PILLAR;
+    }
+
+    void reset() {
+        s = S.IDLE;
+        ticks = 0;
+    }
+
+    void tick(MinecraftClient mc) {
+        ClientPlayerEntity p = mc.player;
+        ClientWorld w = mc.world;
+        Config c = Config.I;
+
+        if (cooldown > 0) cooldown--;
+        if (!c.escapeEnabled || !p.isAlive() || p.isCreative() || p.isSpectator()) {
+            if (s != S.IDLE) release(mc);
+            s = S.IDLE;
+            return;
+        }
+
+        ticks++;
+        float hp = p.getHealth();
+        BlockPos feet = p.getBlockPos();
+
+        switch (s) {
+            case IDLE -> {
+                if (cooldown == 0 && hp > 0 && hp <= c.panicHalf && p.isOnGround()
+                        && !p.isTouchingWater() && !p.isInLava() && !p.hasVehicle()
+                        && mc.currentScreen == null) {
+                    if (!Util.hasPlaceBlock(p)) {
+                        cooldown = 200;
+                        msg(p, "Brak bloku do zakrycia się!");
+                        return;
+                    }
+                    startY = feet.getY();
+                    prevSlot = p.getInventory().selectedSlot;
+                    s = S.DIG;
+                    ticks = 0;
+                    msg(p, "Niskie HP - kopię w dół!");
+                }
+            }
+
+            case DIG -> {
+                if (ticks > 400 || p.isTouchingWater() || p.isInLava()) { abort(mc, "Przerwano kopanie"); return; }
+                if (feet.getY() <= startY - 3) {
+                    mc.options.attackKey.setPressed(false);
+                    s = S.SEAL;
+                    ticks = 0;
+                    return;
+                }
+                BlockPos below = feet.down();
+                if (unsafe(w, below)) { abort(mc, "Niebezpiecznie pod nogami (lawa/woda/bedrock)"); return; }
+                selectTool(mc, w.getBlockState(below));
+                p.setPitch(90f);
+                mc.options.attackKey.setPressed(true);
+            }
+
+            case SEAL -> {
+                mc.options.attackKey.setPressed(false);
+                BlockPos top = feet.up(2);
+                if (!w.getBlockState(top).isReplaceable()) { s = S.HIDE; ticks = 0; return; }
+                if (ticks > 40) { abort(mc, "Nie mogę postawić bloku nad głową"); return; }
+                if (!Util.equipBest(mc, Util::placeScore)) { abort(mc, "Brak bloku"); return; }
+                for (Direction d : Direction.Type.HORIZONTAL) {
+                    BlockPos n = top.offset(d);
+                    if (w.getBlockState(n).isSolidBlock(w, n)) {
+                        Vec3d hit = Vec3d.ofCenter(n).offset(d.getOpposite(), 0.5);
+                        Util.lookAt(p, hit);
+                        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
+                                new BlockHitResult(hit, d.getOpposite(), n, false));
+                        p.swingHand(Hand.MAIN_HAND);
+                        break;
+                    }
+                }
+            }
+
+            case HIDE -> {
+                if (w.getBlockState(feet.up(2)).isReplaceable()) { s = S.SEAL; ticks = 0; return; }
+                float target = Math.min(Math.max(c.resumeHalf, c.panicHalf + 1), p.getMaxHealth() - 0.01f);
+                if (hp >= target) {
+                    msg(p, "Zregenerowano - wychodzę");
+                    s = S.OPEN;
+                    ticks = 0;
+                }
+            }
+
+            case OPEN -> {
+                BlockPos top = feet.up(2);
+                BlockState st = w.getBlockState(top);
+                if (st.getCollisionShape(w, top).isEmpty()) {
+                    mc.options.attackKey.setPressed(false);
+                    s = S.PILLAR;
+                    ticks = 0;
+                    return;
+                }
+                if (ticks > 300) { abort(mc, "Nie mogę się odkopać"); return; }
+                selectTool(mc, st);
+                p.setPitch(-90f);
+                mc.options.attackKey.setPressed(true);
+            }
+
+            case PILLAR -> {
+                if (feet.getY() >= startY && p.isOnGround()) { finish(mc); return; }
+                if (ticks > 300) { abort(mc, "Nie mogę wyjść"); return; }
+                if (!Util.equipBest(mc, Util::placeScore)) { abort(mc, "Brak bloków do wyjścia"); return; }
+                p.setPitch(90f);
+                mc.options.jumpKey.setPressed(true);
+                BlockPos below = feet.down();
+                BlockPos support = below.down();
+                if (w.getBlockState(below).isReplaceable() && !w.getBlockState(support).isReplaceable()) {
+                    Vec3d hit = Vec3d.ofCenter(support).add(0, 0.5, 0);
+                    mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
+                            new BlockHitResult(hit, Direction.UP, support, false));
+                    p.swingHand(Hand.MAIN_HAND);
+                }
+            }
+        }
+    }
+
+    private boolean unsafe(ClientWorld w, BlockPos below) {
+        if (below.getY() <= w.getBottomY() + 4) return true;
+        for (int i = 0; i <= 2; i++) {
+            BlockPos b = below.down(i);
+            if (!w.getFluidState(b).isEmpty()) return true;
+            if (w.getBlockState(b).isOf(Blocks.BEDROCK)) return true;
+        }
+        return false;
+    }
+
+    private void selectTool(MinecraftClient mc, BlockState state) {
+        var inv = mc.player.getInventory();
+        int best = inv.selectedSlot;
+        float bs = inv.getStack(best).getMiningSpeedMultiplier(state);
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = inv.getStack(i);
+            float sp = st.getMiningSpeedMultiplier(state);
+            if (sp > bs) { bs = sp; best = i; }
+        }
+        inv.selectedSlot = best;
+    }
+
+    private void finish(MinecraftClient mc) {
+        ClientPlayerEntity p = mc.player;
+        release(mc);
+        p.setYaw(Config.I.lookYaw);
+        p.setPitch(0f);
+        s = S.IDLE;
+        cooldown = 100;
+        msg(p, "Wyszedłem - patrzę na " + Config.compass(Config.I.lookYaw));
+    }
+
+    private void abort(MinecraftClient mc, String why) {
+        release(mc);
+        s = S.IDLE;
+        cooldown = 200;
+        msg(mc.player, "Ucieczka przerwana: " + why);
+    }
+
+    private void release(MinecraftClient mc) {
+        mc.options.attackKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
+        KeyBinding.updatePressedStates();
+        if (prevSlot >= 0) {
+            mc.player.getInventory().selectedSlot = prevSlot;
+            prevSlot = -1;
+        }
+    }
+
+    private void msg(ClientPlayerEntity p, String m) {
+        p.sendMessage(Text.literal("[AutoEat] " + m), true);
+    }
+}
