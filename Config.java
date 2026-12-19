@@ -13,8 +13,8 @@ public class Config {
 
     // --- AutoEat ---
     public boolean autoEat = true;
-    public int eatStart = 14;          // zacznij jeść gdy głód <= tyle (0-20)
-    public int eatUntil = 20;          // jedz aż głód >= tyle (1-20)
+    public int eatStart = 14;          // zacznij jeść gdy głód <= tyle (0-19)
+    public int eatUntil = 20;          // jedz aż głód >= tyle (1-20), zawsze > eatStart
     public boolean useOffhand = true;  // jedz z offhand jeśli tam jest jedzenie
     public boolean takeFromInventory = true; // auto wybór jedzenia z EQ
     public boolean allowGapples = false;
@@ -28,6 +28,7 @@ public class Config {
     // --- Wizualne ---
     public boolean hologram = true;
     public boolean hud = true;
+    public int hudCorner = 0;          // 0 lewy góra, 1 prawy góra, 2 lewy dół, 3 prawy dół
 
     public static Config I = new Config();
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -46,14 +47,25 @@ public class Config {
         } catch (Exception e) {
             e.printStackTrace();
         }
+        I.validate();
     }
 
     public static void save() {
         try {
+            I.validate();
             Files.writeString(file(), GSON.toJson(I));
         } catch (Exception e) {
             e.printStackTrace();
         }
+    }
+
+    /** Pilnuje zakresów: początek jedzenia zawsze niżej niż cel, ucieczka niżej niż powrót. */
+    public void validate() {
+        eatStart = Math.max(0, Math.min(19, eatStart));
+        eatUntil = Math.max(eatStart + 1, Math.min(20, eatUntil));
+        panicHalf = Math.max(1, Math.min(CAP_HEARTS * 2, panicHalf));
+        resumeHalf = Math.max(panicHalf + 1, Math.min(CAP_HEARTS * 2, resumeHalf));
+        hudCorner = Math.max(0, Math.min(3, hudCorner));
     }
 
     private static final String[] NAMES = {

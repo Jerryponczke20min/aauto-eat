@@ -23,7 +23,7 @@ final class AutoEater {
         ClientPlayerEntity p = mc.player;
         Config c = Config.I;
 
-        if (!c.autoEat || blocked || p.isCreative() || p.isSpectator()) {
+        if (!c.autoEat || blocked || !p.isAlive() || p.isCreative() || p.isSpectator()) {
             if (eating) stop(mc);
             return;
         }
@@ -39,17 +39,24 @@ final class AutoEater {
             ticks = 0;
         }
 
-        if (++ticks > 800 || hunger >= until) {
-            stop(mc);
-            return;
-        }
-        if (!Util.isFood(p.getStackInHand(hand)) && !prepare(mc)) {
+        if (mc.currentScreen != null || ++ticks > 800 || hunger >= until) {
             stop(mc);
             return;
         }
 
-        mc.options.useKey.setPressed(true);
-        if (!p.isUsingItem()) mc.interactionManager.interactItem(p, hand);
+        // Trzymamy klawisz użycia TYLKO gdy faktycznie coś jemy - dzięki temu gra nigdy
+        // nie "kliknie" prawym przyciskiem blokiem z głównej ręki (np. przy jedzeniu z offhand).
+        if (p.isUsingItem()) {
+            mc.options.useKey.setPressed(true);
+            return;
+        }
+        mc.options.useKey.setPressed(false);
+        if (!Util.isFood(p.getStackInHand(hand)) && !prepare(mc)) {
+            stop(mc);
+            return;
+        }
+        mc.interactionManager.interactItem(p, hand);
+        if (p.isUsingItem()) mc.options.useKey.setPressed(true);
     }
 
     /** Wybiera rękę / slot z jedzeniem. Offhand (np. totem) nigdy nie jest ruszany. */

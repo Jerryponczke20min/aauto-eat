@@ -8,7 +8,6 @@ import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.item.ItemStack;
 import net.minecraft.text.Text;
-import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -33,7 +32,20 @@ final class PanicEscape {
         ticks = 0;
     }
 
-    void tick(MinecraftClient mc) {
+    /** Krótki opis do HUD, null gdy nic się nie dzieje. */
+    String status() {
+        return switch (s) {
+            case IDLE -> null;
+            case DIG -> "Ucieczka: kopię w dół";
+            case SEAL -> "Ucieczka: zakrywam się";
+            case HIDE -> "Ukryty: regeneruję HP";
+            case OPEN -> "Ucieczka: odkopuję się";
+            case PILLAR -> "Ucieczka: wychodzę";
+        };
+    }
+
+    /** @param paused true gdy AutoEat właśnie je - jedzenie ma pierwszeństwo, ucieczka czeka. */
+    void tick(MinecraftClient mc, boolean paused) {
         ClientPlayerEntity p = mc.player;
         ClientWorld w = mc.world;
         Config c = Config.I;
@@ -42,6 +54,13 @@ final class PanicEscape {
         if (!c.escapeEnabled || !p.isAlive() || p.isCreative() || p.isSpectator()) {
             if (s != S.IDLE) release(mc);
             s = S.IDLE;
+            return;
+        }
+
+        if (paused) {
+            // nie dotykamy useKey - należy teraz do AutoEat
+            mc.options.attackKey.setPressed(false);
+            mc.options.jumpKey.setPressed(false);
             return;
         }
 
@@ -84,24 +103,39 @@ final class PanicEscape {
 
             case SEAL -> {
                 mc.options.attackKey.setPressed(false);
+                mc.options.jumpKey.setPressed(false);
+                mc.options.sneakKey.setPressed(true); // sneak = blok się stawia, nic się nie otwiera
                 BlockPos top = feet.up(2);
-                if (!w.getBlockState(top).isReplaceable()) { s = S.HIDE; ticks = 0; return; }
-                if (ticks > 40) { abort(mc, "Nie mogę postawić bloku nad głową"); return; }
+                if (!w.getBlockState(top).isReplaceable()) {
+                    mc.options.useKey.setPressed(false);
+                    s = S.HIDE;
+                    ticks = 0;
+                    return;
+                }
+                if (ticks > 80) { abort(mc, "Nie mogę postawić bloku nad głową"); return; }
                 if (!Util.equipBest(mc, Util::placeScore)) { abort(mc, "Brak bloku"); return; }
+
+                boolean aimed = false;
                 for (Direction d : Direction.Type.HORIZONTAL) {
                     BlockPos n = top.offset(d);
                     if (w.getBlockState(n).isSolidBlock(w, n)) {
-                        Vec3d hit = Vec3d.ofCenter(n).offset(d.getOpposite(), 0.5);
-                        Util.lookAt(p, hit);
-                        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
-                                new BlockHitResult(hit, d.getOpposite(), n, false));
-                        p.swingHand(Hand.MAIN_HAND);
+                        // celujemy w ścianę tuż obok miejsca na blok, jak człowiek
+                        Util.lookAt(p, Vec3d.ofCenter(n).offset(d.getOpposite(), 0.5));
+                        if (mc.crosshairTarget instanceof BlockHitResult bhr
+                                && bhr.getBlockPos().equals(n) && bhr.getSide() == d.getOpposite()) {
+                            aimed = true;
+                        }
                         break;
                     }
                 }
+                // Klik dopiero gdy celownik FAKTYCZNIE jest na ścianie, jeden klik na ~6 ticków.
+                // Stawia to normalna logika gry (cooldown, sekwencje pakietów) - bez duchów i desyncu.
+                mc.options.useKey.setPressed(aimed && ticks % 6 == 0);
             }
 
             case HIDE -> {
+                mc.options.sneakKey.setPressed(false);
+                mc.options.useKey.setPressed(false);
                 if (w.getBlockState(feet.up(2)).isReplaceable()) { s = S.SEAL; ticks = 0; return; }
                 float target = Math.min(Math.max(c.resumeHalf, c.panicHalf + 1), p.getMaxHealth() - 0.01f);
                 if (hp >= target) {
@@ -130,16 +164,12 @@ final class PanicEscape {
                 if (feet.getY() >= startY && p.isOnGround()) { finish(mc); return; }
                 if (ticks > 300) { abort(mc, "Nie mogę wyjść"); return; }
                 if (!Util.equipBest(mc, Util::placeScore)) { abort(mc, "Brak bloków do wyjścia"); return; }
+                // Klasyczny pillar: patrz w dół, skacz i trzymaj użycie. Blok stawia sama gra
+                // dopiero gdy się da (po wybiciu w górę), z jej własnym cooldownem.
                 p.setPitch(90f);
+                mc.options.sneakKey.setPressed(false);
                 mc.options.jumpKey.setPressed(true);
-                BlockPos below = feet.down();
-                BlockPos support = below.down();
-                if (w.getBlockState(below).isReplaceable() && !w.getBlockState(support).isReplaceable()) {
-                    Vec3d hit = Vec3d.ofCenter(support).add(0, 0.5, 0);
-                    mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
-                            new BlockHitResult(hit, Direction.UP, support, false));
-                    p.swingHand(Hand.MAIN_HAND);
-                }
+                mc.options.useKey.setPressed(true);
             }
         }
     }
@@ -186,6 +216,8 @@ final class PanicEscape {
     private void release(MinecraftClient mc) {
         mc.options.attackKey.setPressed(false);
         mc.options.jumpKey.setPressed(false);
+        mc.options.sneakKey.setPressed(false);
+        mc.options.useKey.setPressed(false);
         KeyBinding.updatePressedStates();
         if (prevSlot >= 0) {
             mc.player.getInventory().selectedSlot = prevSlot;
