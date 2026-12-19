@@ -8,7 +8,6 @@ import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.item.ItemStack;
 import net.minecraft.text.Text;
-import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -23,6 +22,10 @@ final class PanicEscape {
 
     S s = S.IDLE;
     private int startY, ticks, cooldown, prevSlot = -1;
+    private int sealGhosts;          // ile razy serwer cofnął blok nad głową
+    private Vec3d aimPoint;         // losowy punkt na ścianie / podporze, w który "celujemy"
+    private int aimedFor, reaction = 3, waitClick;
+    private boolean sealFailed;      // serwer nie przyjmuje bloku -> chowamy się bez zakrycia
 
     boolean busy() {
         return s == S.DIG || s == S.SEAL || s == S.OPEN || s == S.PILLAR;
@@ -45,7 +48,8 @@ final class PanicEscape {
         };
     }
 
-    void tick(MinecraftClient mc) {
+    /** @param paused true gdy AutoEat właśnie je - jedzenie ma pierwszeństwo, ucieczka czeka. */
+    void tick(MinecraftClient mc, boolean paused) {
         ClientPlayerEntity p = mc.player;
         ClientWorld w = mc.world;
         Config c = Config.I;
@@ -54,6 +58,13 @@ final class PanicEscape {
         if (!c.escapeEnabled || !p.isAlive() || p.isCreative() || p.isSpectator()) {
             if (s != S.IDLE) release(mc);
             s = S.IDLE;
+            return;
+        }
+
+        if (paused) {
+            // nie dotykamy useKey - należy teraz do AutoEat
+            mc.options.attackKey.setPressed(false);
+            mc.options.jumpKey.setPressed(false);
             return;
         }
 
@@ -72,6 +83,10 @@ final class PanicEscape {
                         return;
                     }
                     startY = feet.getY();
+                    sealGhosts = 0;
+                    sealFailed = false;
+                    aimPoint = null;
+                    aimedFor = 0;
                     prevSlot = p.getInventory().selectedSlot;
                     s = S.DIG;
                     ticks = 0;
@@ -96,27 +111,64 @@ final class PanicEscape {
 
             case SEAL -> {
                 mc.options.attackKey.setPressed(false);
-                mc.options.sneakKey.setPressed(true);
+                mc.options.jumpKey.setPressed(false);
+                mc.options.sneakKey.setPressed(true); // sneak = blok się stawia, nic się nie otwiera
                 BlockPos top = feet.up(2);
-                if (!w.getBlockState(top).isReplaceable()) { s = S.HIDE; ticks = 0; return; }
-                if (ticks > 40) { abort(mc, "Nie mogę postawić bloku nad głową"); return; }
+                if (!w.getBlockState(top).isReplaceable()) {
+                    mc.options.useKey.setPressed(false);
+                    s = S.HIDE;
+                    ticks = 0;
+                    return;
+                }
+                // Poczekaj aż wylądujesz i serwer dogoni Twoją pozycję, inaczej cofa blok.
+                if (ticks < 10 || !p.isOnGround()) {
+                    mc.options.useKey.setPressed(false);
+                    return;
+                }
+                if (ticks > 120) { abort(mc, "Nie mogę postawić bloku nad głową"); return; }
                 if (!Util.equipBest(mc, Util::placeScore)) { abort(mc, "Brak bloku"); return; }
+
+                Direction wall = null;
+                BlockPos n = null;
                 for (Direction d : Direction.Type.HORIZONTAL) {
-                    BlockPos n = top.offset(d);
-                    if (w.getBlockState(n).isSolidBlock(w, n)) {
-                        Vec3d hit = Vec3d.ofCenter(n).offset(d.getOpposite(), 0.5);
-                        Util.lookAt(p, hit);
-                        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
-                                new BlockHitResult(hit, d.getOpposite(), n, false));
-                        p.swingHand(Hand.MAIN_HAND);
-                        break;
-                    }
+                    BlockPos q = top.offset(d);
+                    if (w.getBlockState(q).isSolidBlock(w, q)) { wall = d; n = q; break; }
+                }
+                if (wall == null) { mc.options.useKey.setPressed(false); return; }
+
+                if (aimPoint == null) aimPoint = facePoint(n, wall.getOpposite());
+                HumanAim.step(mc, aimPoint);
+
+                boolean aimed = mc.crosshairTarget instanceof BlockHitResult bhr
+                        && bhr.getBlockPos().equals(n) && bhr.getSide() == wall.getOpposite();
+                if (waitClick > 0) waitClick--;
+                aimedFor = aimed ? aimedFor + 1 : 0;
+
+                // klik dopiero po "czasie reakcji" od ustawienia celownika, potem przerwa jak u człowieka
+                boolean click = aimed && waitClick == 0 && aimedFor >= reaction;
+                mc.options.useKey.setPressed(click);
+                if (click) {
+                    reaction = HumanAim.rnd(2, 6);
+                    waitClick = HumanAim.rnd(8, 14);
+                    aimedFor = 0;
+                    aimPoint = null; // następne celowanie w inne miejsce ściany
                 }
             }
 
             case HIDE -> {
                 mc.options.sneakKey.setPressed(false);
-                if (w.getBlockState(feet.up(2)).isReplaceable()) { s = S.SEAL; ticks = 0; return; }
+                mc.options.useKey.setPressed(false);
+                if (!sealFailed && w.getBlockState(feet.up(2)).isReplaceable()) {
+                    // blok zniknął zaraz po postawieniu = serwer go cofnął (ghost block)
+                    if (ticks < 60 && ++sealGhosts >= 3) {
+                        sealFailed = true;
+                        msg(p, "Serwer cofa bloki - chowam się bez zakrycia");
+                    } else {
+                        s = S.SEAL;
+                        ticks = 0;
+                        return;
+                    }
+                }
                 float target = Math.min(Math.max(c.resumeHalf, c.panicHalf + 1), p.getMaxHealth() - 0.01f);
                 if (hp >= target) {
                     msg(p, "Zregenerowano - wychodzę");
@@ -132,6 +184,8 @@ final class PanicEscape {
                     mc.options.attackKey.setPressed(false);
                     s = S.PILLAR;
                     ticks = 0;
+                    aimPoint = null;
+                    aimedFor = 0;
                     return;
                 }
                 if (ticks > 300) { abort(mc, "Nie mogę się odkopać"); return; }
@@ -142,20 +196,49 @@ final class PanicEscape {
 
             case PILLAR -> {
                 if (feet.getY() >= startY && p.isOnGround()) { finish(mc); return; }
-                if (ticks > 300) { abort(mc, "Nie mogę wyjść"); return; }
+                if (ticks > 160) { abort(mc, "Serwer nie przyjmuje bloków - nie mogę wyjść pillarem"); return; }
                 if (!Util.equipBest(mc, Util::placeScore)) { abort(mc, "Brak bloków do wyjścia"); return; }
-                p.setPitch(90f);
+                mc.options.sneakKey.setPressed(false);
                 mc.options.jumpKey.setPressed(true);
+
                 BlockPos below = feet.down();
                 BlockPos support = below.down();
-                if (w.getBlockState(below).isReplaceable() && !w.getBlockState(support).isReplaceable()) {
-                    Vec3d hit = Vec3d.ofCenter(support).add(0, 0.5, 0);
-                    mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
-                            new BlockHitResult(hit, Direction.UP, support, false));
-                    p.swingHand(Hand.MAIN_HAND);
+                // celujemy w losowy punkt wierzchu podpory, kamera schodzi w dół płynnie
+                if (aimPoint == null || !aimFor.equals(support)) {
+                    aimFor = support;
+                    aimPoint = facePoint(support, Direction.UP);
+                }
+                HumanAim.step(mc, aimPoint);
+
+                boolean aimed = mc.crosshairTarget instanceof BlockHitResult bhr
+                        && bhr.getBlockPos().equals(support) && bhr.getSide() == Direction.UP;
+                boolean canPlace = w.getBlockState(below).isReplaceable() && !w.getBlockState(support).isReplaceable();
+                if (waitClick > 0) waitClick--;
+                aimedFor = (aimed && canPlace) ? aimedFor + 1 : 0;
+
+                boolean click = aimed && canPlace && waitClick == 0 && aimedFor >= reaction;
+                mc.options.useKey.setPressed(click);
+                if (click) {
+                    reaction = HumanAim.rnd(1, 3);
+                    waitClick = HumanAim.rnd(3, 6);
+                    aimedFor = 0;
+                    aimPoint = null;
                 }
             }
         }
+    }
+
+    private BlockPos aimFor = BlockPos.ORIGIN;
+
+    /** Losowy punkt na ścianie bloku (nie zawsze środek), jak przy ręcznym celowaniu. */
+    private static Vec3d facePoint(BlockPos b, Direction face) {
+        Vec3d c = Vec3d.ofCenter(b).offset(face, 0.5);
+        double u = HumanAim.rndF(-0.28f, 0.28f), v = HumanAim.rndF(-0.28f, 0.28f);
+        return switch (face.getAxis()) {
+            case Y -> c.add(u, 0, v);
+            case X -> c.add(0, u, v);
+            case Z -> c.add(u, v, 0);
+        };
     }
 
     private boolean unsafe(ClientWorld w, BlockPos below) {
@@ -201,6 +284,7 @@ final class PanicEscape {
         mc.options.attackKey.setPressed(false);
         mc.options.jumpKey.setPressed(false);
         mc.options.sneakKey.setPressed(false);
+        mc.options.useKey.setPressed(false);
         KeyBinding.updatePressedStates();
         if (prevSlot >= 0) {
             mc.player.getInventory().selectedSlot = prevSlot;

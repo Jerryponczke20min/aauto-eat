@@ -56,7 +56,8 @@ public class AnarchyAutoMod implements ClientModInitializer {
             p.sendMessage(Text.literal("[AutoEat] Kierunek: " + Config.compass(Config.I.lookYaw)), true);
         }
 
-        PANIC.tick(mc);
-        EATER.tick(mc, PANIC.busy());
+        // Jedzenie ma pierwszeństwo: gdy AutoEat je, ucieczka czeka i wraca po zjedzeniu.
+        EATER.tick(mc, false);
+        PANIC.tick(mc, EATER.isEating());
     }
 }
